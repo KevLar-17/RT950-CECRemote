@@ -99,7 +99,7 @@ class MemoryPage(private val a: MainActivity) : Page {
     private fun tuneTo(c: Channel) {
         val fm = c.mod == "FM"
         val off = if (c.txF10 > 0) (c.txF10 - c.rxF10) / 100000.0 else 0.0
-        val extra = if (fm) "Its offset and tones are set too, through the radio's menu (a few seconds)." else "The mode is set too."
+        val extra = if (fm) "Its offset and TX tone are set too, through the radio's menu (a few seconds). The RX tone is turned off." else "The mode is set too."
         u.confirm("Tune", "Set the radio's VFO to ${Channel.mhz(c.rxF10)} MHz (${c.name})?\n$extra", "Tune") {
             if (!a.link.online) { a.toast("Not connected"); return@confirm }
             a.link.job("Setting up ${c.name.ifEmpty { Channel.mhz(c.rxF10) }}", { j ->
@@ -116,7 +116,7 @@ class MemoryPage(private val a: MainActivity) : Page {
                         if (n == null || !d.storeText(n.path, String.format(java.util.Locale.US, "%.4f", Math.abs(off)))) failed.add("offset")
                     }
                     if (!pick(d, "TX CTCSS") { toneFits(c.txTone, it) }) failed.add("TX tone" + if (c.txTone.startsWith("D")) " (DCS ${c.txTone})" else "")
-                    if (!pick(d, "RX CTCSS") { toneFits(c.rxTone, it) }) failed.add("RX tone" + if (c.rxTone.startsWith("D")) " (DCS ${c.rxTone})" else "")
+                    if (!pick(d, "RX CTCSS") { it.equals("OFF", true) }) failed.add("RX tone off")   /* always off: nothing is missed when a station sends no tone */
                 }
                 failed
             }, { failed ->
