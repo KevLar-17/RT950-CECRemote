@@ -149,6 +149,11 @@ class MainActivity : Activity() {
         }
         tabScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setBackgroundColor(C.BAR); addView(bar) }
         root.addView(tabScroll)
+        /* Android 15+ draws under the system bars: keep the page clear of them */
+        if (android.os.Build.VERSION.SDK_INT >= 35) root.setOnApplyWindowInsetsListener { v, i ->
+            val b = i.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout() or android.view.WindowInsets.Type.ime())
+            v.setPadding(b.left, b.top, b.right, b.bottom); i
+        }
         setContentView(root)
         setPill(false, "Connect")
         show(radio)
