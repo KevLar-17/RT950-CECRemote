@@ -129,6 +129,7 @@ class MainActivity : Activity() {
         val pages = listOf(
             Triple("◎", "Radio", radio),
             Triple("☰", "Memory", MemoryPage(this)),
+            Triple("⌖", "Nearby", NearbyPage(this)),
             Triple("⚙", "Radio Setup", RadioSetupPage(this)),
             Triple("▦", "Apps", AppsPage(this).also { AppsPageRef.page = it }),
             Triple("▣", "Disk", DiskPage(this)),
