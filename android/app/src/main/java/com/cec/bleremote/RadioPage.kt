@@ -1,6 +1,7 @@
 package com.cec.bleremote
 
-/* RadioPage.kt - the live radio: frequency (the dial, steps, keypad entry), VFO A/B, mode, the S-meter, squelch / TX state.
+/* RadioPage.kt - the live radio: frequency (the dial, steps, keypad entry), VFO A/B, mode, the S-meter, squelch / TX state,
+   band and favorite buttons, and the repeater / quick settings (shift, offset, tones, squelch, power, bandwidth).
    The radio takes frequency and mode only on its main screen (ui_cat_set_freq / ui_cat_set_mode); the page says so. */
 
 import android.text.SpannableString
@@ -12,6 +13,8 @@ import android.view.ViewGroup
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
 
 class RadioPage(private val a: MainActivity) : Page {
@@ -24,6 +27,30 @@ class RadioPage(private val a: MainActivity) : Page {
     private var step = a.prefs.getInt("step", 12500)
     private var curF10 = 0L; private var wantF10 = 0L; private var wantT = 0L
     private var lastMode = -1
+
+    /* bands: where a band button goes the first time; later it returns to the frequency last used on that band (f10 = 10 Hz units) */
+    private class Band(val name: String, val lo: Long, val hi: Long, val def: Long, val mode: Int)
+    private val BANDS = listOf(
+        Band("2 m", 14400000, 14800000, 14652000, 0x08), Band("1.25 m", 22200000, 22500000, 22350000, 0x08),
+        Band("70 cm", 42000000, 45000000, 44600000, 0x08), Band("Air", 10800000, 13700000, 12150000, 0x04),
+        Band("WX", 16240000, 16255000, 16255000, 0x08))
+    private val favRow = u.row()
+
+    /* the settings this page shows: found in the radio's settings tree by name (the tree differs between Dock versions) */
+    private class Want(val key: String, val title: String, val exact: List<String>, val fuzzy: (String) -> Boolean)
+    private class Item(val w: Want, var node: Dock.Node, var text: String?)
+    private val WANTS = listOf(
+        Want("dir", "Shift direction", listOf("direction", "shift", "shift direction", "offset direction", "offset dir")) { (it.contains("shift") || it.contains("direction")) && !it.contains("scan") },
+        Want("off", "Offset", listOf("offset", "offset freq", "offset frequency")) { it.contains("offset") && !it.contains("dir") },
+        Want("txt", "TX tone", listOf("tx ctcss", "tx tone", "tx ctcss/dcs", "t-ctcss")) { it.contains("tx") && (it.contains("ctcss") || it.contains("tone")) && !it.contains("dtmf") },
+        Want("rxt", "RX tone", listOf("rx ctcss", "rx tone", "rx ctcss/dcs", "r-ctcss")) { it.contains("rx") && (it.contains("ctcss") || it.contains("tone")) && !it.contains("dtmf") },
+        Want("sql", "Squelch", listOf("squelch", "sql", "squelch level", "sql level")) { it.contains("squelch") || it.startsWith("sql") },
+        Want("pwr", "Power", listOf("power", "tx power", "txpower", "power level")) { n -> n.contains("power") && listOf("save", "auto", "off", "power on", "msg", "down", "key").none { n.contains(it) } },
+        Want("bw", "Bandwidth", listOf("bandwidth", "band width", "width", "wide/narrow", "w/n", "narrow")) { it.contains("width") || it.contains("narrow") || it.contains("wide") })
+    private val setList = u.col()
+    private var items = listOf<Item>()
+    private var setLoaded = false; private var setT = 0L
+    private val labels = HashMap<String, List<String>>()
 
     init {
         val root = u.col(14)
@@ -52,6 +79,15 @@ class RadioPage(private val a: MainActivity) : Page {
         r1.addView(HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(modes) }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 3f))
         root.addView(r1, u.lp(bottom = 10))
 
+        /* bands and favorites */
+        val bands = u.row()
+        for (b in BANDS) bands.addView(u.chip(b.name, false) { band(b) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = u.dp(6) })
+        root.addView(u.section("Band"))
+        root.addView(HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(bands) }, u.lp(bottom = 4))
+        root.addView(u.section("Favorites"))
+        root.addView(HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(favRow) }, u.lp(bottom = 4))
+        drawFavs()
+
         /* steps */
         root.addView(u.section("Step"))
         val steps = u.row()
@@ -70,6 +106,11 @@ class RadioPage(private val a: MainActivity) : Page {
         r2.addView(side, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         r2.addView(Dial(a) { tune(it) }, LinearLayout.LayoutParams(0, u.dp(230), 2.2f).apply { leftMargin = u.dp(12) })
         root.addView(r2, u.lp(top = 4))
+
+        /* repeater and quick settings */
+        root.addView(u.section("Repeater and radio settings"))
+        root.addView(setList)
+        drawSettings()
         view = u.scroll(root)
         a.link.onStatus = { st -> status(st) }
     }
@@ -121,6 +162,150 @@ class RadioPage(private val a: MainActivity) : Page {
         else tvNote.visibility = View.GONE
     }
 
-    override fun onShow() { a.link.pollWanted = true }
+    /* ---------------- bands and favorites ---------------- */
+    private fun jump(f10: Long, mode: Int) {
+        a.link.mode(mode); lastMode = mode; markModes(mode)
+        wantF10 = f10; wantT = System.currentTimeMillis(); showFreq(f10); a.link.tune(f10)
+    }
+    private fun band(b: Band) {
+        if (!ok()) return
+        val e = a.prefs.edit()
+        BANDS.firstOrNull { curF10 in it.lo..it.hi }?.let { e.putLong("band_" + it.name, curF10) }
+        e.apply()
+        jump(a.prefs.getLong("band_" + b.name, b.def).takeIf { it in b.lo..b.hi } ?: b.def, b.mode)
+    }
+
+    private fun favs(): JSONArray = try { JSONArray(a.prefs.getString("favs", "[]")) } catch (_: Exception) { JSONArray() }
+    private fun drawFavs() {
+        favRow.removeAllViews()
+        val lp = { LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = u.dp(6) } }
+        favRow.addView(u.chip("＋ Save this", true) { saveFav() }, lp())
+        val l = favs()
+        for (i in 0 until l.length()) {
+            val o = l.getJSONObject(i); val name = o.optString("n"); val f = o.optLong("f"); val m = o.optInt("m", 0x08)
+            val c = u.chip(name, false) { if (ok()) jump(f, m) }
+            c.setOnLongClickListener {
+                u.confirm(name, String.format(Locale.US, "%.5f MHz %s", f / 100000.0, Dock.modeName(m)) + "\n\nRemove this favorite?", "Remove", true) {
+                    val now = favs(); val keep = JSONArray()
+                    for (k in 0 until now.length()) { val x = now.getJSONObject(k); if (!(x.optString("n") == name && x.optLong("f") == f)) keep.put(x) }
+                    a.prefs.edit().putString("favs", keep.toString()).apply(); drawFavs()
+                }
+                true
+            }
+            favRow.addView(c, lp())
+        }
+        if (l.length() == 0) favRow.addView(u.text("Saves the frequency and mode on screen. Hold a favorite to remove it.", 12f, C.DIM))
+    }
+    private fun saveFav() {
+        if (curF10 == 0L) { a.toast("Connect to the radio first"); return }
+        val f = curF10; val m = if (lastMode >= 0) lastMode else 0x08
+        u.input("Name this favorite", "club repeater", String.format(Locale.US, "%.4f", f / 100000.0)) { t ->
+            val name = t.ifEmpty { String.format(Locale.US, "%.4f", f / 100000.0) }.take(18)
+            a.prefs.edit().putString("favs", favs().put(JSONObject().put("n", name).put("f", f).put("m", m)).toString()).apply()
+            drawFavs()
+        }
+    }
+
+    /* ---------------- repeater and quick settings ---------------- */
+    private fun key(p: IntArray) = p.joinToString(".")
+    private fun usable(n: Dock.Node) = n.type == Dock.Node.OPT || n.type == Dock.Node.EDIT
+
+    /** the paths found earlier: key -> (path, the node's name then), or null when there are none */
+    private fun saved(): Map<String, Pair<IntArray, String>>? = try {
+        val o = JSONObject(a.prefs.getString("rs_paths", "{}") ?: "{}"); val m = HashMap<String, Pair<IntArray, String>>()
+        for (k in o.keys()) { val e = o.getJSONObject(k); m[k] = e.getString("p").split('.').filter { it.isNotEmpty() }.map { it.toInt() }.toIntArray() to e.getString("n") }
+        m.takeIf { it.isNotEmpty() }
+    } catch (_: Exception) { null }
+
+    /** one walk through the settings tree: the best match for each wanted setting (an exact name beats a similar one) */
+    private fun scan(j: Link.Job): Map<String, Pair<IntArray, String>> {
+        val best = HashMap<String, Triple<Int, IntArray, String>>()
+        var seen = 0
+        fun walk(p: IntArray) {
+            if (seen >= 400 || WANTS.all { best[it.key]?.first == 2 }) return
+            val n = j.dock.node(p); seen++
+            j.progress("Finding the settings (first time only)", seen, 0)
+            val name = n.name.trim(); val low = name.lowercase(Locale.US)
+            if (p.isNotEmpty() && usable(n)) for (w in WANTS) {
+                val score = if (low in w.exact) 2 else if (w.fuzzy(low)) 1 else 0
+                if (score > (best[w.key]?.first ?: 0)) best[w.key] = Triple(score, p, name)
+            }
+            if (n.type == Dock.Node.SUB && p.size < 4 && name != "Channel mode" && !name.startsWith("Zone")) for (i in 0 until minOf(n.n, 60)) walk(p + i)
+        }
+        walk(IntArray(0))
+        val o = JSONObject()
+        for ((k, v) in best) o.put(k, JSONObject().put("p", key(v.second)).put("n", v.third))
+        a.prefs.edit().putString("rs_paths", o.toString()).apply()
+        return best.mapValues { it.value.second to it.value.third }
+    }
+
+    /** the current values; null when the tree is not the one the paths were found in */
+    private fun read(j: Link.Job, paths: Map<String, Pair<IntArray, String>>): List<Item>? {
+        val out = ArrayList<Item>()
+        for (w in WANTS) {
+            val (p, name) = paths[w.key] ?: continue
+            val n = j.dock.node(p)
+            if (!usable(n) || !n.name.trim().equals(name, true)) return null
+            out.add(Item(w, n, if (n.type == Dock.Node.EDIT) j.dock.editText(p) else null))
+        }
+        return out
+    }
+
+    private fun loadSettings(rescan: Boolean) {
+        if (!a.link.online) { a.toast("Connect to the radio first"); return }
+        a.link.job("Reading the radio's settings", { j ->
+            (if (rescan) null else saved()?.let { read(j, it) }) ?: read(j, scan(j)) ?: emptyList()
+        }, { l -> items = l; setLoaded = true; setT = System.currentTimeMillis(); drawSettings() }, { a.toast(it) })
+    }
+
+    private fun drawSettings() {
+        setList.removeAllViews()
+        if (!setLoaded) {
+            setList.addView(u.text("Shift, offset, tones, squelch, power and bandwidth of the radio. The first read looks through the radio's menu and takes a while.", 12.5f, C.SUB), u.lp(bottom = 8))
+            setList.addView(u.button("Read from the radio", Ui.B.SOFT) { loadSettings(false) }); return
+        }
+        for (it in items) {
+            val own = it.node.name.trim()
+            setList.addView(u.item(it.w.title, if (own.equals(it.w.title, true)) "" else "Radio menu: $own", it.text ?: it.node.label.trim()) { change(it) })
+        }
+        if (items.isEmpty()) setList.addView(u.text("None of these settings were found in this radio's menu. The Radio Setup tab shows the menu as the radio names it.", 12.5f, C.AMBER), u.lp(bottom = 8))
+        else setList.addView(u.text("Changed as from the radio's own menu, for the VFO it shows. Check the radio before transmitting.", 12f, C.DIM).apply { setPadding(u.dp(4), 0, u.dp(4), u.dp(8)) })
+        val r = u.row()
+        r.addView(u.button("Refresh", Ui.B.GHOST) { loadSettings(false) }, u.wlp(1f, 0))
+        r.addView(u.button("Search the menu again", Ui.B.GHOST) { labels.clear(); loadSettings(true) }, u.wlp(1.6f).apply { leftMargin = u.dp(8) })
+        setList.addView(r)
+    }
+
+    private fun change(it: Item) {
+        val p = it.node.path; val title = it.w.title
+        val refused = "The radio refused it. Use VFO mode on the radio's main screen."
+        if (it.node.type == Dock.Node.EDIT) {
+            u.input(title, "", it.text ?: "", true) { v ->
+                a.link.job(title, { j -> val ok = j.dock.storeText(p, v); ok to j.dock.editText(p) }, { (ok, t) ->
+                    if (!ok) a.toast(refused)
+                    it.text = t; drawSettings()
+                }, { e -> a.toast(e) })
+            }
+            return
+        }
+        val pick = { l: List<String> ->
+            u.pick(title, l, it.node.cur) { opt ->
+                a.link.job(title, { j -> val ok = j.dock.choose(p, opt); ok to j.dock.node(p) }, { (ok, n) ->
+                    if (!ok) a.toast(refused)
+                    it.node = n; drawSettings()
+                }, { e -> a.toast(e) })
+            }
+        }
+        val have = labels[key(p)]
+        if (have != null) pick(have)
+        else a.link.job(title, { j -> (0 until it.node.n).map { i -> j.progress(title, i, it.node.n); j.dock.optionLabel(p, i).trim() } },
+            { l -> labels[key(p)] = l; pick(l) }, { e -> a.toast(e) })
+    }
+
+    /* the Nearby page changes these settings too: read them again when the page comes back (the paths are known, so it is quick) */
+    private fun freshen() { if (a.link.online && saved() != null && System.currentTimeMillis() - setT > 5000) { setT = System.currentTimeMillis(); loadSettings(false) } }
+
+    override fun onShow() { a.link.pollWanted = true; freshen() }
+    override fun onOnline() { setLoaded = false; items = emptyList(); labels.clear(); setT = 0; drawSettings(); if (view.isAttachedToWindow) freshen() }
     override fun onHide() { a.link.pollWanted = false }
 }
