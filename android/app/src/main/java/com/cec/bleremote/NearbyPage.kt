@@ -1,18 +1,34 @@
 package com.cec.bleremote
 
-/* NearbyPage.kt - repeaters (HearHam.com) and airport frequencies (OurAirports) around the phone. */
+/* NearbyPage.kt - repeaters (HearHam.com) and airport frequencies (OurAirports) around the phone, as a map and a list. */
 
 import android.Manifest
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.RectF
+import android.util.LruCache
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import org.json.JSONArray
 import java.io.File
+import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 class NearbyPage(private val a: MainActivity) : Page {
-    private class Spot(val name: String, val mhz: Double, val am: Boolean, val info: String, val km: Float, val off: Double = 0.0, val tone: Double? = null)
+    private class Spot(val name: String, val mhz: Double, val am: Boolean, val info: String, val km: Float, val lat: Double, val lon: Double, val off: Double = 0.0, val tone: Double? = null)
     private val u = a.u
     override val view: View
     private val list = u.col()
@@ -20,6 +36,8 @@ class NearbyPage(private val a: MainActivity) : Page {
     private val chips = ArrayList<android.widget.TextView>()
     private var filter = 0
     private var spots = listOf<Spot>()
+    private var shown = listOf<Spot>()
+    private val map = SlippyMap(a, u) { hits -> tapped(hits.mapNotNull { shown.getOrNull(it) }) }
     private var busy = false
 
     init {
@@ -33,8 +51,10 @@ class NearbyPage(private val a: MainActivity) : Page {
         root.addView(r, u.lp(bottom = 8))
         root.addView(u.button("Refresh", Ui.B.PRIMARY) { load(true) }, u.lp(bottom = 8))
         root.addView(note, u.lp(bottom = 8))
+        map.visibility = View.GONE
+        root.addView(map, u.lp(h = u.dp(300), bottom = 10))
         root.addView(list)
-        root.addView(u.text("Repeaters from HearHam.com (user-contributed); airports from OurAirports.", 11.5f, C.SUB))
+        root.addView(u.text("Repeaters from HearHam.com (user-contributed); airports from OurAirports; map from OpenStreetMap.", 11.5f, C.SUB))
         view = u.scroll(root)
     }
 
@@ -96,20 +116,20 @@ class NearbyPage(private val a: MainActivity) : Page {
                     val off = o.optLong("offset") / 1e6
                     val tone = o.optString("encode").takeIf { it.isNotBlank() && it != "null" && it != "0" }
                     val info = listOfNotNull(tone?.let { "tone $it" }, if (off != 0.0) "%+.3f MHz".format(off) else null)
-                    out.add(Spot(o.optString("callsign"), o.optLong("frequency") / 1e6, false, info.joinToString(" · "), d, off, tone?.toDoubleOrNull()?.takeIf { it in 60.0..260.0 }))
+                    out.add(Spot(o.optString("callsign"), o.optLong("frequency") / 1e6, false, info.joinToString(" · "), d, o.optDouble("latitude"), o.optDouble("longitude"), off, tone?.toDoubleOrNull()?.takeIf { it in 60.0..260.0 }))
                 }
                 val base = "https://davidmegginson.github.io/ourairports-data/"
-                val near = HashMap<String, Float>()
+                val near = HashMap<String, Spot>()
                 rows(get("airports.csv", base + "airports.csv", fresh)) { g ->
                     val lat = g("latitude_deg").toDoubleOrNull(); val lon = g("longitude_deg").toDoubleOrNull()
-                    if (lat != null && lon != null && g("type") != "closed") km(lat, lon).let { if (it <= 80) near[g("ident")] = it }
+                    if (lat != null && lon != null && g("type") != "closed") km(lat, lon).let { if (it <= 80) near[g("ident")] = Spot("", 0.0, true, "", it, lat, lon) }
                 }
                 rows(get("freqs.csv", base + "airport-frequencies.csv", fresh)) { g ->
                     val id = g("airport_ident"); val d = near[id]; val f = g("frequency_mhz").toDoubleOrNull()
-                    if (d != null && f != null && f >= 108 && f < 137) out.add(Spot("$id ${g("type")}", f, true, "", d))
+                    if (d != null && f != null && f >= 108 && f < 137) out.add(Spot("$id ${g("type")}", f, true, "", d.km, d.lat, d.lon))
                 }
                 out.sortBy { it.km }
-                a.ui.post { spots = out; busy = false; render() }
+                a.ui.post { spots = out; busy = false; map.here(here.latitude, here.longitude); render() }
             } catch (e: Exception) {
                 a.ui.post { busy = false; note.text = "Could not load: ${e.message}" }
             }
@@ -164,13 +184,147 @@ class NearbyPage(private val a: MainActivity) : Page {
     private fun render() {
         list.removeAllViews()
         val show = spots.filter { filter == 0 || (filter == 2) == it.am }.take(150)
-        note.text = "${show.size} within 80 km. Tap to tune."
+        shown = show
+        note.text = "${show.size} within 80 km. Tap a pin or a row to tune."
+        map.visibility = View.VISIBLE
+        map.pins(show.map { SlippyMap.Pin(it.lat, it.lon, if (it.am) C.AMBER else C.ACC) })
         for (s in show) {
-            val sub = "%.5f MHz %s".format(s.mhz, if (s.am) "AM" else "FM") + if (s.info.isEmpty()) "" else " · ${s.info}"
-            list.addView(u.item(s.name, sub, "%.0f km".format(s.km)) {
-                if (!a.link.online) a.toast("Not connected")
-                else tune(s)
-            }, u.lp(bottom = 6))
+            list.addView(u.item(s.name, sub(s), "%.0f km".format(s.km)) { choose(s) }, u.lp(bottom = 6))
         }
+    }
+
+    private fun sub(s: Spot) = "%.5f MHz %s".format(s.mhz, if (s.am) "AM" else "FM") + if (s.info.isEmpty()) "" else " · ${s.info}"
+
+    private fun choose(s: Spot) {
+        if (!a.link.online) a.toast("Not connected")
+        else tune(s)
+    }
+
+    /* A pin can stand for several entries (an airport's frequencies, repeaters on one site): always ask, so a stray tap never retunes the radio. */
+    private fun tapped(hits: List<Spot>) {
+        if (hits.isEmpty()) return
+        val some = hits.take(12)
+        u.pick("Tune the radio to", some.map { "${it.name}\n${sub(it)} · ${"%.0f km".format(it.km)}" }, -1) { choose(some[it]) }
+    }
+}
+
+/* A small OpenStreetMap view: plain canvas, no library, so the build stays dependency-free. Drag, pinch, double-tap. */
+@SuppressLint("ViewConstructor")
+class SlippyMap(ctx: Context, private val u: Ui, private val onTap: (List<Int>) -> Unit) : View(ctx) {
+    class Pin(val lat: Double, val lon: Double, val col: Int) {
+        val x = (lon + 180) / 360
+        val y = Math.toRadians(lat.coerceIn(-85.0, 85.0)).let { (1 - Math.log(Math.tan(it) + 1 / Math.cos(it)) / Math.PI) / 2 }
+    }
+    private var pins = listOf<Pin>()
+    private var me: Pin? = null
+    private var cx = 0.5; private var cy = 0.5; private var zoom = 3.0          // the centre (0..1 of the world) and the zoom level
+    private val base = 256.0 * maxOf(1f, resources.displayMetrics.density / 1.5f) // screen pixels per tile at a whole zoom level
+    private val world get() = base * Math.pow(2.0, zoom)
+    private val tiles = LruCache<String, Bitmap>(96)
+    private val busy = ConcurrentHashMap.newKeySet<String>()
+    private val failed = ConcurrentHashMap<String, Long>()
+    private val pool = Executors.newFixedThreadPool(2)                           // OpenStreetMap asks for two connections at most
+    private val dir = File(ctx.cacheDir, "tiles").apply { mkdirs() }
+    private val bmp = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = u.dpf(1.5f) }
+    private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = u.dpf(10f); color = Color.rgb(40, 40, 40) }
+    private val src = Rect(); private val dst = RectF()
+
+    init { background = u.round(Color.rgb(221, 221, 221), 14); clipToOutline = true }
+
+    fun pins(p: List<Pin>) { pins = p; invalidate() }
+    fun here(lat: Double, lon: Double) {
+        val first = me == null
+        me = Pin(lat, lon, C.GREEN)
+        if (first) { cx = me!!.x; cy = me!!.y; zoom = 9.0 }
+        invalidate()
+    }
+
+    private fun sx(x: Double): Float { var d = x - cx; if (d > 0.5) d -= 1; if (d < -0.5) d += 1; return (d * world + width / 2.0).toFloat() }
+    private fun sy(y: Double) = ((y - cy) * world + height / 2.0).toFloat()
+
+    private fun zoomAt(fx: Float, fy: Float, dz: Double) {
+        val wx = cx + (fx - width / 2.0) / world; val wy = cy + (fy - height / 2.0) / world
+        zoom = (zoom + dz).coerceIn(3.0, 18.0)
+        cx = wx - (fx - width / 2.0) / world; cy = wy - (fy - height / 2.0) / world
+        clamp()
+    }
+    private fun clamp() { cx -= Math.floor(cx); cy = cy.coerceIn(0.0, 1.0); invalidate() }
+
+    private val pinch = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(d: ScaleGestureDetector): Boolean { zoomAt(d.focusX, d.focusY, Math.log(d.scaleFactor.toDouble()) / Math.log(2.0)); return true }
+    })
+    private val touch = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent) = true
+        override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean { cx += dx / world; cy += dy / world; clamp(); return true }
+        override fun onDoubleTap(e: MotionEvent): Boolean { zoomAt(e.x, e.y, 1.0); return true }
+        override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+            val r = u.dpf(22f)
+            val hits = pins.indices.map { it to Math.hypot((sx(pins[it].x) - e.x).toDouble(), (sy(pins[it].y) - e.y).toDouble()) }.filter { it.second <= r }.sortedBy { it.second }
+            if (hits.isNotEmpty()) onTap(hits.map { it.first })
+            return true
+        }
+    })
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) parent?.requestDisallowInterceptTouchEvent(true)   // the page around the map scrolls
+        pinch.onTouchEvent(e); if (!pinch.isInProgress) touch.onTouchEvent(e)
+        return true
+    }
+
+    private fun tile(z: Int, x: Int, y: Int, fetch: Boolean): Bitmap? {
+        val key = "$z/$x/$y"
+        tiles.get(key)?.let { return it }
+        if (!fetch || System.currentTimeMillis() - (failed[key] ?: 0L) < 15000 || !busy.add(key)) return null
+        pool.execute {
+            try {
+                val f = File(dir, "${z}_${x}_$y.png")
+                if (!f.exists()) {
+                    val c = URL("https://tile.openstreetmap.org/$key.png").openConnection() as HttpURLConnection
+                    c.connectTimeout = 10000; c.readTimeout = 15000
+                    c.setRequestProperty("User-Agent", "CECRemote-Nearby/1.1 (Android; github.com/KevLar-17/RT950-CECRemote)")
+                    val tmp = File(dir, "${z}_${x}_$y.tmp")
+                    try { c.inputStream.use { i -> tmp.outputStream().use { i.copyTo(it) } } } finally { c.disconnect() }
+                    tmp.renameTo(f)
+                }
+                val b = BitmapFactory.decodeFile(f.path)
+                if (b == null) { f.delete(); failed[key] = System.currentTimeMillis() } else { tiles.put(key, b); postInvalidate() }
+            } catch (_: Exception) { failed[key] = System.currentTimeMillis() }
+            busy.remove(key)
+        }
+        return null
+    }
+
+    override fun onDraw(c: Canvas) {
+        val z = Math.floor(zoom).toInt().coerceIn(0, 19); val n = 1 shl z
+        val s = world / n                                                         // the size of one tile on the screen
+        val left = cx * n - width / 2.0 / s; val top = cy * n - height / 2.0 / s
+        for (ty in Math.floor(top).toInt()..Math.floor(top + height / s).toInt()) {
+            if (ty < 0 || ty >= n) continue
+            for (tx in Math.floor(left).toInt()..Math.floor(left + width / s).toInt()) {
+                val x = Math.floorMod(tx, n)
+                dst.set(((tx - left) * s).toFloat(), ((ty - top) * s).toFloat(), ((tx + 1 - left) * s).toFloat(), ((ty + 1 - top) * s).toFloat())
+                val b = tile(z, x, ty, true)
+                if (b != null) c.drawBitmap(b, null, dst, bmp)
+                else if (z > 0) tile(z - 1, x / 2, ty / 2, false)?.let { p ->          // until it arrives: the quarter of the tile one level up
+                    val hw = p.width / 2; val hh = p.height / 2
+                    src.set((x % 2) * hw, (ty % 2) * hh, (x % 2 + 1) * hw, (ty % 2 + 1) * hh)
+                    c.drawBitmap(p, src, dst, bmp)
+                }
+            }
+        }
+        val r = u.dpf(6f)
+        edge.color = Color.rgb(9, 12, 18)
+        for (p in pins) { fill.color = p.col; val x = sx(p.x); val y = sy(p.y); c.drawCircle(x, y, r, fill); c.drawCircle(x, y, r, edge) }
+        me?.let { p ->
+            val x = sx(p.x); val y = sy(p.y)
+            fill.color = Color.WHITE; c.drawCircle(x, y, r * 1.5f, fill); fill.color = p.col; c.drawCircle(x, y, r, fill); c.drawCircle(x, y, r * 1.5f, edge)
+        }
+        val credit = "© OpenStreetMap contributors"; val w = ink.measureText(credit); val pad = u.dpf(4f)
+        fill.color = Color.argb(190, 255, 255, 255)
+        c.drawRect(width - w - pad * 2, height - ink.textSize - pad * 2, width.toFloat(), height.toFloat(), fill)
+        c.drawText(credit, width - w - pad, height - pad - ink.descent() / 2, ink)
     }
 }
