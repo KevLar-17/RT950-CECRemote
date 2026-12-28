@@ -22,7 +22,7 @@ class RadioPage(private val a: MainActivity) : Page {
     override val view: View
     private val tvFreq: TextView; private val tvVfo: TextView; private val tvMode: TextView; private val tvSq: TextView; private val tvTx: TextView
     private val tvNote: TextView; private val meter = SMeter(a)
-    private val modeChips = ArrayList<Pair<Int, TextView>>(); private val stepChips = ArrayList<Pair<Int, TextView>>()
+    private val modeChips = ArrayList<Pair<Int, TextView>>()
     private val STEPS = intArrayOf(100, 1000, 2500, 5000, 6250, 10000, 12500, 25000, 100000, 1000000)
     private var step = a.prefs.getInt("step", 12500)
     private var curF10 = 0L; private var wantF10 = 0L; private var wantT = 0L
@@ -31,6 +31,8 @@ class RadioPage(private val a: MainActivity) : Page {
        channels read on the Memory page, the favorites and the stations tuned from the Nearby page */
     private val tvName = u.text("", 16f, C.ACC, true)
     private var names = HashMap<Long, String>(); private var nameF = -1L
+    private val tvTone = u.text("", 13f, C.AMBER, true)          /* the TX tone, as last read with the settings below */
+    private val favHint = u.text("Saves the frequency and mode on screen. Hold a favorite to remove it.", 12f, C.DIM)
 
     /* bands: where a band button goes the first time; later it returns to the frequency last used on that band (f10 = 10 Hz units) */
     private class Band(val name: String, val lo: Long, val hi: Long, val def: Long, val mode: Int)
@@ -68,7 +70,10 @@ class RadioPage(private val a: MainActivity) : Page {
         disp.addView(tvName, u.lp())
         tvFreq = u.mono("---.---", 46f, C.TEXT).apply { gravity = Gravity.END; setPadding(0, u.dp(2), 0, u.dp(2)); setOnClickListener { keypad() } }
         disp.addView(tvFreq, u.lp())
-        disp.addView(u.text("MHz", 11f, C.SUB).apply { gravity = Gravity.END }, u.lp())
+        val under = u.row()
+        under.addView(tvTone, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        under.addView(u.text("MHz", 11f, C.SUB))
+        disp.addView(under, u.lp())
         disp.addView(meter, u.lp(h = u.dp(34), top = 12))
         tvNote = u.text("", 12.5f, C.AMBER).apply { visibility = View.GONE; setPadding(0, u.dp(8), 0, 0) }
         disp.addView(tvNote)
@@ -92,26 +97,28 @@ class RadioPage(private val a: MainActivity) : Page {
         root.addView(HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(bands) }, u.lp(bottom = 4))
         root.addView(u.section("Favorites"))
         root.addView(HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(favRow) }, u.lp(bottom = 4))
+        root.addView(favHint.apply { setPadding(u.dp(6), u.dp(2), u.dp(6), 0) })
         drawFavs()
-
-        /* steps */
-        root.addView(u.section("Step"))
-        val steps = u.row()
-        for (s in STEPS) {
-            val c = u.chip(stepLabel(s), s == step) { step = s; a.prefs.edit().putInt("step", s).apply(); stepChips.forEach { (v, t) -> u.setChip(t, v == s) } }
-            stepChips.add(s to c); steps.addView(c, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = u.dp(6) })
-        }
-        root.addView(HorizontalScrollView(a).apply { isHorizontalScrollBarEnabled = false; addView(steps) }, u.lp(bottom = 8))
 
         /* the dial with up / down / keypad */
         val r2 = u.row()
         val side = u.col()
-        side.addView(u.button("▲", Ui.B.SOFT) { tune(1) }, u.lp(bottom = 8))
-        side.addView(u.button("Enter", Ui.B.PRIMARY) { keypad() }, u.lp(bottom = 8))
-        side.addView(u.button("▼", Ui.B.SOFT) { tune(-1) }, u.lp())
-        r2.addView(side, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        r2.addView(Dial(a) { tune(it) }, LinearLayout.LayoutParams(0, u.dp(230), 2.2f).apply { leftMargin = u.dp(12) })
-        root.addView(r2, u.lp(top = 4))
+        fun small(b: TextView) = b.apply { minHeight = u.dp(36); setPadding(u.dp(10), u.dp(6), u.dp(10), u.dp(6)); textSize = 13f }
+        /* the step: one small button that opens the list (the row of step chips took a whole section) */
+        lateinit var stepBtn: TextView
+        stepBtn = small(u.button("Step ${stepLabel(step)}", Ui.B.GHOST) {
+            u.pick("Step", STEPS.map { stepLabel(it) + if (it >= 1000) "Hz" else " Hz" }, STEPS.indexOf(step)) { i ->
+                step = STEPS[i]; a.prefs.edit().putInt("step", step).apply(); stepBtn.text = "Step ${stepLabel(step)}"
+            }
+        })
+        /* two rows of two small buttons beside a small dial */
+        val ra = u.row(); val rb = u.row()
+        ra.addView(stepBtn, u.wlp(1f, 0)); ra.addView(small(u.button("Enter", Ui.B.PRIMARY) { keypad() }), u.wlp(1f, 0).apply { leftMargin = u.dp(6) })
+        rb.addView(small(u.button("▼", Ui.B.SOFT) { tune(-1) }), u.wlp(1f, 0)); rb.addView(small(u.button("▲", Ui.B.SOFT) { tune(1) }), u.wlp(1f, 0).apply { leftMargin = u.dp(6) })
+        side.addView(ra, u.lp(bottom = 6)); side.addView(rb, u.lp())
+        r2.addView(side, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.7f))
+        r2.addView(Dial(a) { tune(it) }, LinearLayout.LayoutParams(0, u.dp(96), 1f).apply { leftMargin = u.dp(10) })
+        root.addView(r2, u.lp(top = 12))
 
         /* repeater and quick settings */
         root.addView(u.section("Repeater and radio settings"))
@@ -213,7 +220,7 @@ class RadioPage(private val a: MainActivity) : Page {
             }
             favRow.addView(c, lp())
         }
-        if (l.length() == 0) favRow.addView(u.text("Saves the frequency and mode on screen. Hold a favorite to remove it.", 12f, C.DIM))
+        favHint.visibility = if (l.length() == 0) View.VISIBLE else View.GONE
     }
     private fun saveFav() {
         if (curF10 == 0L) { a.toast("Connect to the radio first"); return }
@@ -295,6 +302,7 @@ class RadioPage(private val a: MainActivity) : Page {
 
     private fun drawSettings() {
         setList.removeAllViews()
+        tvTone.text = items.firstOrNull { it.w.key == "txt" }?.let { "TX tone " + it.node.label.trim() } ?: ""
         if (!setLoaded) {
             setList.addView(u.text("Shift, offset, tones, squelch, power and bandwidth of the radio. The first read looks through the radio's menu and takes a while.", 12.5f, C.SUB), u.lp(bottom = 8))
             setList.addView(u.button("Read from the radio", Ui.B.SOFT) { loadSettings(false) }); return
