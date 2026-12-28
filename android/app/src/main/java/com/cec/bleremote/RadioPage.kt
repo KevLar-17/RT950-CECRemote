@@ -27,6 +27,10 @@ class RadioPage(private val a: MainActivity) : Page {
     private var step = a.prefs.getInt("step", 12500)
     private var curF10 = 0L; private var wantF10 = 0L; private var wantT = 0L
     private var lastMode = -1
+    /* the name shown over the frequency: the radio does not report its channel, so the frequency is looked up among the memory
+       channels read on the Memory page, the favorites and the stations tuned from the Nearby page */
+    private val tvName = u.text("", 16f, C.ACC, true)
+    private var names = HashMap<Long, String>(); private var nameF = -1L
 
     /* bands: where a band button goes the first time; later it returns to the frequency last used on that band (f10 = 10 Hz units) */
     private class Band(val name: String, val lo: Long, val hi: Long, val def: Long, val mode: Int)
@@ -60,7 +64,9 @@ class RadioPage(private val a: MainActivity) : Page {
         tvVfo = u.badge("VFO -", C.ACC); tvMode = u.badge("--", C.AMBER); tvSq = u.badge("SQL", C.DIM); tvTx = u.badge("TX", C.DIM)
         for (b in listOf(tvVfo, tvMode, tvSq, tvTx)) badges.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = u.dp(6) })
         disp.addView(badges)
-        tvFreq = u.mono("---.---", 46f, C.TEXT).apply { gravity = Gravity.END; setPadding(0, u.dp(10), 0, u.dp(2)); setOnClickListener { keypad() } }
+        tvName.apply { gravity = Gravity.END; maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; setPadding(0, u.dp(8), 0, 0) }
+        disp.addView(tvName, u.lp())
+        tvFreq = u.mono("---.---", 46f, C.TEXT).apply { gravity = Gravity.END; setPadding(0, u.dp(2), 0, u.dp(2)); setOnClickListener { keypad() } }
         disp.addView(tvFreq, u.lp())
         disp.addView(u.text("MHz", 11f, C.SUB).apply { gravity = Gravity.END }, u.lp())
         disp.addView(meter, u.lp(h = u.dp(34), top = 12))
@@ -150,6 +156,7 @@ class RadioPage(private val a: MainActivity) : Page {
 
     fun status(s: Dock.Status) {
         curF10 = s.f10
+        if (s.f10 != nameF) { nameF = s.f10; tvName.text = names[s.f10] ?: "" }
         if (wantF10 != 0L && (s.f10 == wantF10 || System.currentTimeMillis() - wantT > 1500)) wantF10 = 0L
         if (wantF10 == 0L) showFreq(s.f10)
         tvVfo.text = "VFO " + when (s.vfoB) { true -> "B"; false -> "A"; null -> "-" }
@@ -160,6 +167,18 @@ class RadioPage(private val a: MainActivity) : Page {
         meter.tx = s.tx; meter.s = s.s
         if (s.ui != 0) { tvNote.visibility = View.VISIBLE; tvNote.text = "The radio shows another screen: frequency and mode changes need its main screen." }
         else tvNote.visibility = View.GONE
+    }
+
+    private fun loadNames() {
+        val m = HashMap<Long, String>()
+        try { val o = JSONObject(a.prefs.getString("nb_names", "{}") ?: "{}"); for (k in o.keys()) k.toLongOrNull()?.let { m[it] = o.optString(k) } } catch (_: Exception) {}
+        val l = favs(); for (i in 0 until l.length()) l.getJSONObject(i).let { m[it.optLong("f")] = it.optString("n") }
+        for (z in 9 downTo 0) try {
+            val b = java.io.File(a.filesDir, "zone$z.bin").takeIf { it.exists() }?.readBytes() ?: continue
+            if (b.size >= 99 * 32) for (i in 98 downTo 0) { val c = Channel(z * 99 + i + 1, b, i * 32); if (!c.empty && c.name.isNotBlank()) m[c.rxF10] = c.name.trim() }
+        } catch (_: Exception) {}
+        names = m; nameF = -1L
+        a.link.status?.let { nameF = it.f10; tvName.text = m[it.f10] ?: "" }
     }
 
     /* ---------------- bands and favorites ---------------- */
@@ -188,7 +207,7 @@ class RadioPage(private val a: MainActivity) : Page {
                 u.confirm(name, String.format(Locale.US, "%.5f MHz %s", f / 100000.0, Dock.modeName(m)) + "\n\nRemove this favorite?", "Remove", true) {
                     val now = favs(); val keep = JSONArray()
                     for (k in 0 until now.length()) { val x = now.getJSONObject(k); if (!(x.optString("n") == name && x.optLong("f") == f)) keep.put(x) }
-                    a.prefs.edit().putString("favs", keep.toString()).apply(); drawFavs()
+                    a.prefs.edit().putString("favs", keep.toString()).apply(); drawFavs(); loadNames()
                 }
                 true
             }
@@ -202,7 +221,7 @@ class RadioPage(private val a: MainActivity) : Page {
         u.input("Name this favorite", "club repeater", String.format(Locale.US, "%.4f", f / 100000.0)) { t ->
             val name = t.ifEmpty { String.format(Locale.US, "%.4f", f / 100000.0) }.take(18)
             a.prefs.edit().putString("favs", favs().put(JSONObject().put("n", name).put("f", f).put("m", m)).toString()).apply()
-            drawFavs()
+            drawFavs(); loadNames()
         }
     }
 
@@ -233,28 +252,44 @@ class RadioPage(private val a: MainActivity) : Page {
             if (n.type == Dock.Node.SUB && p.size < 4 && name != "Channel mode" && !name.startsWith("Zone")) for (i in 0 until minOf(n.n, 60)) walk(p + i)
         }
         walk(IntArray(0))
+        return best.mapValues { it.value.second to it.value.third }.also { store(it) }
+    }
+    private fun store(m: Map<String, Pair<IntArray, String>>) {
         val o = JSONObject()
-        for ((k, v) in best) o.put(k, JSONObject().put("p", key(v.second)).put("n", v.third))
+        for ((k, v) in m) o.put(k, JSONObject().put("p", key(v.first)).put("n", v.second))
         a.prefs.edit().putString("rs_paths", o.toString()).apply()
-        return best.mapValues { it.value.second to it.value.third }
     }
 
-    /** the current values; null when the tree is not the one the paths were found in */
-    private fun read(j: Link.Job, paths: Map<String, Pair<IntArray, String>>): List<Item>? {
-        val out = ArrayList<Item>()
+    /** The current values. The radio's menu moves its items with the mode and the shift (an item comes and goes, the ones after it
+        move up or down), so a setting that is not at its place is looked for by name beside it; one that is not there now is
+        left out. This never searches the whole menu: that is scan(), on the buttons only. */
+    private fun read(j: Link.Job, paths: Map<String, Pair<IntArray, String>>): List<Item> {
+        val out = ArrayList<Item>(); val now = HashMap(paths); var moved = false
+        val kids = HashMap<String, List<Dock.Node>>()
+        fun fits(n: Dock.Node, name: String) = usable(n) && n.name.trim().equals(name, true)
         for (w in WANTS) {
             val (p, name) = paths[w.key] ?: continue
-            val n = j.dock.node(p)
-            if (!usable(n) || !n.name.trim().equals(name, true)) return null
-            out.add(Item(w, n, if (n.type == Dock.Node.EDIT) j.dock.editText(p) else null))
+            var n = j.dock.node(p)
+            if (!fits(n, name)) {
+                if (p.isEmpty()) continue
+                val parent = p.copyOf(p.size - 1)
+                val l = kids.getOrPut(key(parent)) {
+                    val pn = j.dock.node(parent)
+                    if (pn.type == Dock.Node.SUB) (0 until minOf(pn.n, 60)).map { j.dock.node(parent + it) } else emptyList()
+                }
+                n = l.firstOrNull { fits(it, name) } ?: continue
+                now[w.key] = n.path to name; moved = true
+            }
+            out.add(Item(w, n, if (n.type == Dock.Node.EDIT) j.dock.editText(n.path) else null))
         }
+        if (moved) store(now)
         return out
     }
 
     private fun loadSettings(rescan: Boolean) {
         if (!a.link.online) { a.toast("Connect to the radio first"); return }
         a.link.job("Reading the radio's settings", { j ->
-            (if (rescan) null else saved()?.let { read(j, it) }) ?: read(j, scan(j)) ?: emptyList()
+            read(j, (if (rescan) null else saved()) ?: scan(j))
         }, { l -> items = l; setLoaded = true; setT = System.currentTimeMillis(); drawSettings() }, { a.toast(it) })
     }
 
@@ -296,16 +331,16 @@ class RadioPage(private val a: MainActivity) : Page {
                 }, { e -> a.toast(e) })
             }
         }
-        val have = labels[key(p)]
+        val have = labels[it.w.key]
         if (have != null) pick(have)
         else a.link.job(title, { j -> (0 until it.node.n).map { i -> j.progress(title, i, it.node.n); j.dock.optionLabel(p, i).trim() } },
-            { l -> labels[key(p)] = l; pick(l) }, { e -> a.toast(e) })
+            { l -> labels[it.w.key] = l; pick(l) }, { e -> a.toast(e) })
     }
 
     /* the Nearby page changes these settings too: read them again when the page comes back (the paths are known, so it is quick) */
     private fun freshen() { if (a.link.online && saved() != null && System.currentTimeMillis() - setT > 5000) { setT = System.currentTimeMillis(); loadSettings(false) } }
 
-    override fun onShow() { a.link.pollWanted = true; freshen() }
+    override fun onShow() { a.link.pollWanted = true; loadNames(); freshen() }
     override fun onOnline() { setLoaded = false; items = emptyList(); labels.clear(); setT = 0; drawSettings(); if (view.isAttachedToWindow) freshen() }
     override fun onHide() { a.link.pollWanted = false }
 }
