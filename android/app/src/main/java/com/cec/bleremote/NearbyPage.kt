@@ -12,7 +12,7 @@ import java.io.File
 import java.net.URL
 
 class NearbyPage(private val a: MainActivity) : Page {
-    private class Spot(val name: String, val mhz: Double, val am: Boolean, val info: String, val km: Float)
+    private class Spot(val name: String, val mhz: Double, val am: Boolean, val info: String, val km: Float, val off: Double = 0.0, val tone: Double? = null)
     private val u = a.u
     override val view: View
     private val list = u.col()
@@ -96,7 +96,7 @@ class NearbyPage(private val a: MainActivity) : Page {
                     val off = o.optLong("offset") / 1e6
                     val tone = o.optString("encode").takeIf { it.isNotBlank() && it != "null" && it != "0" }
                     val info = listOfNotNull(tone?.let { "tone $it" }, if (off != 0.0) "%+.3f MHz".format(off) else null)
-                    out.add(Spot(o.optString("callsign"), o.optLong("frequency") / 1e6, false, info.joinToString(" · "), d))
+                    out.add(Spot(o.optString("callsign"), o.optLong("frequency") / 1e6, false, info.joinToString(" · "), d, off, tone?.toDoubleOrNull()?.takeIf { it in 60.0..260.0 }))
                 }
                 val base = "https://davidmegginson.github.io/ourairports-data/"
                 val near = HashMap<String, Float>()
@@ -116,6 +116,51 @@ class NearbyPage(private val a: MainActivity) : Page {
         }.start()
     }
 
+    /* Tone and shift have no CAT command: they are set through the radio's settings menu (PROTOCOL.md 10). */
+    private fun find(d: Dock, name: String, path: IntArray = IntArray(0)): Dock.Node? {
+        val n = d.node(path)
+        if (n.name.trim().equals(name, true)) return n
+        if (n.type != Dock.Node.SUB || path.size >= 4 || n.name.trim() == "Channel mode" || n.name.startsWith("Zone")) return null
+        for (i in 0 until n.n) find(d, name, path + i)?.let { return it }
+        return null
+    }
+
+    private fun pick(d: Dock, name: String, match: (String) -> Boolean): Boolean {
+        val n = find(d, name) ?: return false
+        for (i in 0 until n.n) if (match(d.optionLabel(n.path, i).trim())) return d.choose(n.path, i)
+        return false
+    }
+
+    private fun tune(s: Spot) {
+        val f10 = Math.round(s.mhz * 100000)
+        if (s.am) { a.link.mode(4); a.link.tune(f10); a.show(a.radio); return }
+        a.link.job("Setting up ${s.name}", { j ->
+            val d = j.dock
+            val failed = ArrayList<String>()
+            if (!d.setFreq(f10) || !d.setMode(8)) failed.add("frequency")
+            Thread.sleep(400)
+            val sign = if (s.off > 0) "+" else "-"
+            val dirOk = pick(d, "Direction") { l ->
+                if (s.off == 0.0) l.equals("OFF", true) else l.startsWith(sign) || l.equals(if (s.off > 0) "plus" else "minus", true)
+            }
+            if (!dirOk) failed.add("shift direction")
+            if (s.off != 0.0) {
+                val n = find(d, "Offset")
+                if (n == null || !d.storeText(n.path, String.format(java.util.Locale.US, "%.4f", Math.abs(s.off)))) failed.add("offset")
+            }
+            val toneOk = pick(d, "TX CTCSS") { l ->
+                if (s.tone == null) l.equals("OFF", true)
+                else l.filter { it.isDigit() || it == '.' }.toDoubleOrNull()?.let { Math.abs(it - s.tone) < 0.05 } == true
+            }
+            if (!toneOk) failed.add("TX tone")
+            if (!pick(d, "RX CTCSS") { it.equals("OFF", true) }) failed.add("RX tone off")
+            failed
+        }, { failed ->
+            if (failed.isEmpty()) { a.toast("${s.name} set. Check the radio before transmitting."); a.show(a.radio) }
+            else a.toast("Not set: ${failed.joinToString()}. Use VFO mode, main screen.")
+        }, { a.toast(it) })
+    }
+
     private fun render() {
         list.removeAllViews()
         val show = spots.filter { filter == 0 || (filter == 2) == it.am }.take(150)
@@ -124,7 +169,7 @@ class NearbyPage(private val a: MainActivity) : Page {
             val sub = "%.5f MHz %s".format(s.mhz, if (s.am) "AM" else "FM") + if (s.info.isEmpty()) "" else " · ${s.info}"
             list.addView(u.item(s.name, sub, "%.0f km".format(s.km)) {
                 if (!a.link.online) a.toast("Not connected")
-                else { a.link.mode(if (s.am) 4 else 8); a.link.tune(Math.round(s.mhz * 100000)); a.show(a.radio) }
+                else tune(s)
             }, u.lp(bottom = 6))
         }
     }
