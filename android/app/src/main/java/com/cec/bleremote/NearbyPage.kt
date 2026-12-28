@@ -21,6 +21,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
@@ -151,8 +152,17 @@ class NearbyPage(private val a: MainActivity) : Page {
         return false
     }
 
+    /* the Radio page shows this name over the frequency */
+    private fun remember(s: Spot, f10: Long) = try {
+        val o = JSONObject(a.prefs.getString("nb_names", "{}") ?: "{}")
+        o.remove(f10.toString()); o.put(f10.toString(), s.name.trim())
+        while (o.length() > 60) o.remove(o.keys().next())
+        a.prefs.edit().putString("nb_names", o.toString()).apply()
+    } catch (_: Exception) {}
+
     private fun tune(s: Spot) {
         val f10 = Math.round(s.mhz * 100000)
+        if (s.name.isNotBlank()) remember(s, f10)
         if (s.am) { a.link.mode(4); a.link.tune(f10); a.show(a.radio); return }
         a.link.job("Setting up ${s.name}", { j ->
             val d = j.dock
@@ -189,10 +199,11 @@ class NearbyPage(private val a: MainActivity) : Page {
         map.visibility = View.VISIBLE
         map.pins(show.map { SlippyMap.Pin(it.lat, it.lon, if (it.am) C.AMBER else C.ACC) })
         for (s in show) {
-            list.addView(u.item(s.name, sub(s), "%.0f km".format(s.km)) { choose(s) }, u.lp(bottom = 6))
+            list.addView(u.item(label(s), sub(s), "%.0f km".format(s.km)) { choose(s) }, u.lp(bottom = 6))
         }
     }
 
+    private fun label(s: Spot) = if (s.am) "✈  ${s.name}" else s.name
     private fun sub(s: Spot) = "%.5f MHz %s".format(s.mhz, if (s.am) "AM" else "FM") + if (s.info.isEmpty()) "" else " · ${s.info}"
 
     private fun choose(s: Spot) {
@@ -204,7 +215,7 @@ class NearbyPage(private val a: MainActivity) : Page {
     private fun tapped(hits: List<Spot>) {
         if (hits.isEmpty()) return
         val some = hits.take(12)
-        u.pick("Tune the radio to", some.map { "${it.name}\n${sub(it)} · ${"%.0f km".format(it.km)}" }, -1) { choose(some[it]) }
+        u.pick("Tune the radio to", some.map { "${label(it)}\n${sub(it)} · ${"%.0f km".format(it.km)}" }, -1) { choose(some[it]) }
     }
 }
 
